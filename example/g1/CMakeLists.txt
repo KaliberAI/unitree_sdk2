@@ -19,6 +19,12 @@ target_link_libraries(g1_dex3_example unitree_sdk2)
 add_executable(g1_userctrl_dds_example high_level/g1_userctrl_dds_example.cpp)
 target_link_libraries(g1_userctrl_dds_example unitree_sdk2)
 
+add_executable(g1_arm_record high_level/g1_arm_record.cpp)
+target_link_libraries(g1_arm_record unitree_sdk2)
+
+add_executable(g1_arm_replay high_level/g1_arm_replay.cpp)
+target_link_libraries(g1_arm_replay unitree_sdk2)
+
 find_package(Boost COMPONENTS program_options)
 if(Boost_FOUND)
     add_executable(g1_termination low_level/terminations.cpp)
