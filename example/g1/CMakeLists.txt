@@ -19,11 +19,6 @@ target_link_libraries(g1_dex3_example unitree_sdk2)
 add_executable(g1_userctrl_dds_example high_level/g1_userctrl_dds_example.cpp)
 target_link_libraries(g1_userctrl_dds_example unitree_sdk2)
 
-add_executable(g1_arm_record high_level/g1_arm_record.cpp)
-target_link_libraries(g1_arm_record unitree_sdk2)
-
-add_executable(g1_arm_replay high_level/g1_arm_replay.cpp)
-target_link_libraries(g1_arm_replay unitree_sdk2)
 
 find_package(Boost COMPONENTS program_options)
 if(Boost_FOUND)
@@ -38,11 +33,18 @@ find_package(yaml-cpp QUIET)
 if(yaml-cpp_FOUND)
     if (${yaml-cpp_VERSION} VERSION_GREATER_EQUAL "0.6")
         message(STATUS "Found yaml-cpp version ${yaml-cpp_VERSION}")
+
         add_executable(g1_dual_arm_example low_level/g1_dual_arm_example.cpp)
         target_link_libraries(g1_dual_arm_example PRIVATE unitree_sdk2 yaml-cpp)
         target_compile_definitions(g1_dual_arm_example PUBLIC BLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/low_level/behavior_lib/")
+
+        add_executable(g1_arm_record high_level/g1_arm_record.cpp)
+        target_link_libraries(g1_arm_record PRIVATE unitree_sdk2 yaml-cpp)
+
+        add_executable(g1_arm_replay high_level/g1_arm_replay.cpp)
+        target_link_libraries(g1_arm_replay PRIVATE unitree_sdk2 yaml-cpp)
     else()
-        message(STATUS "yaml-cpp version ${yaml-cpp_VERSION} is too old, skipping build of g1_dual_arm_example.")
+        message(STATUS "yaml-cpp version ${yaml-cpp_VERSION} is too old, skipping build of g1_dual_arm_example, g1_arm_record, g1_arm_replay.")
     endif()
 endif()
 

@@ -2,19 +2,23 @@
 //
 // Subscribes to rt/lowstate at 50 Hz and captures the 17 arm+waist joint
 // positions. Leg joints are not touched — sport_mode keeps running normally.
-// Saves frames to a binary file that g1_arm_replay can play back.
+// Saves frames to a .seq file (YAML, same format as motion.seq) that
+// g1_arm_replay can play back.
 //
 // Usage:
 //   g1_arm_record <network_interface> <output_file>
 //
 // Example:
-//   ./g1_arm_record eth0 wave.bin
+//   ./g1_arm_record eth0 wave.seq
+
+#include <yaml-cpp/yaml.h>
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -63,7 +67,7 @@ enum JointIndex {
     kRightWristYaw,
 };
 
-// The 17 joints recorded (7 left arm + 7 right arm + 3 waist).
+// The 17 joints recorded: 7 left arm + 7 right arm + 3 waist.
 // Leg joints are excluded — they are not part of the arm_sdk interface.
 static const std::array<JointIndex, 17> kArmJoints = {
     JointIndex::kLeftShoulderPitch,  JointIndex::kLeftShoulderRoll,
@@ -81,40 +85,50 @@ static const std::array<JointIndex, 17> kArmJoints = {
 
 constexpr int   kNumJoints = 17;
 constexpr float kSampleDt  = 0.02f;  // 50 Hz
+constexpr int   kFrameRate = static_cast<int>(1.0f / kSampleDt);  // 50
 
-// ─── Binary file format ────────────────────────────────────────────────────
-// Offset  Size   Field
-//  0       4     magic      = 0x47314152 ("G1AR")
-//  4       4     num_joints (uint32)
-//  8       4     dt         (float, seconds per frame)
-// 12       4     num_frames (uint32)
-// 16      4 * num_joints * num_frames   frame data, row-major (float32)
-// ──────────────────────────────────────────────────────────────────────────
-
-constexpr uint32_t kFileMagic = 0x47314152u;
-
-struct FileHeader {
-    uint32_t magic;
-    uint32_t num_joints;
-    float    dt;
-    uint32_t num_frames;
-};
-
-bool SaveRecording(const std::string& path,
-                   const std::vector<std::array<float, kNumJoints>>& frames,
-                   float dt) {
-    std::ofstream f(path, std::ios::binary);
+// Writes recorded frames to a .seq YAML file.
+// Format mirrors motion.seq: CompositeSeq with one MultiValueSeq component.
+bool SaveSeq(const std::string& path,
+             const std::vector<std::array<float, kNumJoints>>& frames) {
+    std::ofstream f(path);
     if (!f) {
         std::cerr << "Cannot open file for writing: " << path << "\n";
         return false;
     }
-    FileHeader hdr{kFileMagic, kNumJoints, dt,
-                   static_cast<uint32_t>(frames.size())};
-    f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+
+    YAML::Emitter out(f);
+    out.SetDoublePrecision(8);
+
+    out << YAML::BeginMap;
+    out << YAML::Key << "type"           << YAML::Value << "CompositeSeq";
+    out << YAML::Key << "content"        << YAML::Value << "G1ArmMotion";
+    out << YAML::Key << "format_version" << YAML::Value << 4;
+    out << YAML::Key << "frame_rate"     << YAML::Value << kFrameRate;
+    out << YAML::Key << "num_frames"     << YAML::Value << (int)frames.size();
+    out << YAML::Key << "components"     << YAML::Value;
+    out << YAML::BeginSeq;
+
+    // Single component: joint positions for the 17 arm+waist joints
+    out << YAML::BeginMap;
+    out << YAML::Key << "type"       << YAML::Value << "MultiValueSeq";
+    out << YAML::Key << "content"    << YAML::Value << "JointDisplacement";
+    out << YAML::Key << "frame_rate" << YAML::Value << kFrameRate;
+    out << YAML::Key << "num_frames" << YAML::Value << (int)frames.size();
+    out << YAML::Key << "num_parts"  << YAML::Value << kNumJoints;
+    out << YAML::Key << "frames"     << YAML::Value;
+    out << YAML::BeginSeq;
     for (const auto& frame : frames) {
-        f.write(reinterpret_cast<const char*>(frame.data()),
-                kNumJoints * sizeof(float));
+        out << YAML::Flow << YAML::BeginSeq;
+        for (float v : frame) out << v;
+        out << YAML::EndSeq;
     }
+    out << YAML::EndSeq;  // frames
+    out << YAML::EndMap;  // component
+
+    out << YAML::EndSeq;  // components
+    out << YAML::EndMap;  // root
+
     return f.good();
 }
 
@@ -122,7 +136,7 @@ int main(int argc, char const* argv[]) {
     if (argc < 3) {
         std::cout << "Usage: " << argv[0]
                   << " <network_interface> <output_file>\n"
-                  << "Example: " << argv[0] << " eth0 wave.bin\n";
+                  << "Example: " << argv[0] << " eth0 wave.seq\n";
         return -1;
     }
 
@@ -181,7 +195,7 @@ int main(int argc, char const* argv[]) {
               << total_sec << " s).\n";
     std::cout << "Saving to: " << filepath << " ... " << std::flush;
 
-    if (SaveRecording(filepath, frames, kSampleDt)) {
+    if (SaveSeq(filepath, frames)) {
         std::cout << "done.\n";
     } else {
         std::cerr << "FAILED.\n";
