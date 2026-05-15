@@ -1,8 +1,11 @@
-// G1 arm motion recorder.
+// G1 arm motion recorder with kinesthetic teaching.
 //
-// Subscribes to rt/lowstate at 50 Hz and captures the 17 arm+waist joint
-// positions. Leg joints are not touched — sport_mode keeps running normally.
-// Saves frames to a .seq file (YAML, same format as motion.seq) that
+// Engages rt/arm_sdk in zero-stiffness (damping-only) mode so the arms become
+// backdrivable — you can physically pose them by hand. Meanwhile the legs
+// remain under sport_mode and the robot stays balanced.
+//
+// Subscribes to rt/lowstate to capture the actual joint positions at 50 Hz
+// and saves them to a .seq file (YAML, same format as motion.seq) that
 // g1_arm_replay can play back.
 //
 // Usage:
@@ -16,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -25,12 +29,18 @@
 #include <thread>
 #include <vector>
 
+#include <unitree/idl/hg/LowCmd_.hpp>
 #include <unitree/idl/hg/LowState_.hpp>
+#include <unitree/robot/channel/channel_publisher.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
 
-static const std::string kTopicState = "rt/lowstate";
+static const std::string kTopicArmSDK = "rt/arm_sdk";
+static const std::string kTopicState  = "rt/lowstate";
 
-// Joint index enum matching the G1 motor ordering in LowState.
+static std::atomic<bool> g_shutdown{false};
+static void SigintHandler(int) { g_shutdown.store(true); }
+
+// Joint index enum matching the G1 motor ordering in LowState/LowCmd.
 enum JointIndex {
     kLeftHipPitch = 0,
     kLeftHipRoll,
@@ -65,6 +75,14 @@ enum JointIndex {
     kRightWristRoll,
     kRightWristPitch,
     kRightWristYaw,
+
+    // arm_sdk uses this slot to carry the blending weight [0, 1]
+    kNotUsedJoint,
+    kNotUsedJoint1,
+    kNotUsedJoint2,
+    kNotUsedJoint3,
+    kNotUsedJoint4,
+    kNotUsedJoint5
 };
 
 // The 17 joints recorded: 7 left arm + 7 right arm + 3 waist.
@@ -83,9 +101,15 @@ static const std::array<JointIndex, 17> kArmJoints = {
     JointIndex::kWaistPitch
 };
 
-constexpr int   kNumJoints = 17;
-constexpr float kSampleDt  = 0.02f;  // 50 Hz
-constexpr int   kFrameRate = static_cast<int>(1.0f / kSampleDt);  // 50
+constexpr int   kNumJoints    = 17;
+constexpr float kSampleDt     = 0.02f;  // 50 Hz
+constexpr int   kFrameRate    = static_cast<int>(1.0f / kSampleDt);
+
+// Zero-stiffness gains: kp=0 disables position holding, small kd gives just
+// enough damping to keep the arm from oscillating while you move it by hand.
+constexpr float kDampKp       = 0.f;
+constexpr float kDampKd       = 0.8f;
+constexpr float kRampDuration = 2.0f;   // seconds for weight ramp in/out
 
 // Writes recorded frames to a .seq YAML file.
 // Format mirrors motion.seq: CompositeSeq with one MultiValueSeq component.
@@ -109,7 +133,6 @@ bool SaveSeq(const std::string& path,
     out << YAML::Key << "components"     << YAML::Value;
     out << YAML::BeginSeq;
 
-    // Single component: joint positions for the 17 arm+waist joints
     out << YAML::BeginMap;
     out << YAML::Key << "type"       << YAML::Value << "MultiValueSeq";
     out << YAML::Key << "content"    << YAML::Value << "JointDisplacement";
@@ -145,10 +168,17 @@ int main(int argc, char const* argv[]) {
 
     unitree::robot::ChannelFactory::Instance()->Init(0, network_interface);
 
+    using LowCmd   = unitree_hg::msg::dds_::LowCmd_;
     using LowState = unitree_hg::msg::dds_::LowState_;
+
+    // Publisher: arm_sdk overlay — sport_mode keeps the legs under control
+    unitree::robot::ChannelPublisherPtr<LowCmd> pub;
+    pub.reset(new unitree::robot::ChannelPublisher<LowCmd>(kTopicArmSDK));
+    pub->InitChannel();
+
+    // Subscriber: read joint positions at the robot's publish rate
     LowState state_msg{};
     std::mutex state_mutex;
-
     unitree::robot::ChannelSubscriberPtr<LowState> sub;
     sub.reset(new unitree::robot::ChannelSubscriber<LowState>(kTopicState));
     sub->InitChannel(
@@ -162,39 +192,91 @@ int main(int argc, char const* argv[]) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     std::cout << " OK\n";
 
-    std::cout << "Press ENTER to start recording...\n";
-    std::cin.get();
+    // Shared state between the main thread and the publisher thread.
+    // The publisher must keep streaming at all times to hold arm_sdk authority.
+    std::atomic<float> weight{0.f};
+    auto period = std::chrono::milliseconds(static_cast<int>(kSampleDt * 1000.f));
 
-    std::vector<std::array<float, kNumJoints>> frames;
-    std::atomic<bool> stop_flag{false};
+    // Helper: read the current 17 arm joint positions from the cached state
+    auto read_arm_positions = [&]() {
+        std::array<float, kNumJoints> q{};
+        std::lock_guard<std::mutex> lk(state_mutex);
+        for (int i = 0; i < kNumJoints; ++i) {
+            q[i] = state_msg.motor_state().at(kArmJoints[i]).q();
+        }
+        return q;
+    };
 
-    // Capture thread: samples joint positions at kSampleDt intervals
-    std::thread record_thread([&]() {
-        auto period = std::chrono::milliseconds(
-            static_cast<int>(kSampleDt * 1000.f));
-        while (!stop_flag.load()) {
-            std::array<float, kNumJoints> frame{};
-            {
-                std::lock_guard<std::mutex> lk(state_mutex);
-                for (int i = 0; i < kNumJoints; ++i) {
-                    frame[i] = state_msg.motor_state().at(kArmJoints[i]).q();
-                }
+    // Continuous publisher: sends zero-stiffness commands so the arms stay
+    // backdrivable. q is set to the live measured position so as soon as the
+    // user lets go, the small kd damping settles the arm right where it is.
+    std::atomic<bool> stop_publisher{false};
+    std::thread publisher_thread([&]() {
+        LowCmd cmd{};
+        while (!stop_publisher.load()) {
+            auto q_now = read_arm_positions();
+            cmd.motor_cmd().at(JointIndex::kNotUsedJoint).q(weight.load());
+            for (int j = 0; j < kNumJoints; ++j) {
+                cmd.motor_cmd().at(kArmJoints[j]).q(q_now[j]);
+                cmd.motor_cmd().at(kArmJoints[j]).dq(0.f);
+                cmd.motor_cmd().at(kArmJoints[j]).kp(kDampKp);
+                cmd.motor_cmd().at(kArmJoints[j]).kd(kDampKd);
+                cmd.motor_cmd().at(kArmJoints[j]).tau(0.f);
             }
-            frames.push_back(frame);
+            pub->Write(cmd);
             std::this_thread::sleep_for(period);
         }
     });
 
-    std::cout << "Recording... Press ENTER to stop.\n";
+    std::signal(SIGINT, SigintHandler);
+
+    std::cout << "\nPress ENTER to engage damping mode (arms become free)...\n";
     std::cin.get();
-    stop_flag.store(true);
+
+    // Phase 1: ramp weight 0 → 1 so arm_sdk takes over smoothly from sport_mode
+    std::cout << "Engaging damping (" << kRampDuration << " s)...\n";
+    int ramp_steps = static_cast<int>(kRampDuration / kSampleDt);
+    for (int i = 0; i < ramp_steps; ++i) {
+        weight.store(static_cast<float>(i + 1) / ramp_steps);
+        std::this_thread::sleep_for(period);
+    }
+    std::cout << "Arms are now backdrivable — move them by hand.\n";
+
+    std::cout << "\nPress ENTER to START recording...\n";
+    std::cin.get();
+
+    // Phase 2: capture frames at kSampleDt cadence
+    std::vector<std::array<float, kNumJoints>> frames;
+    std::atomic<bool> stop_recording{false};
+    std::thread record_thread([&]() {
+        while (!stop_recording.load()) {
+            frames.push_back(read_arm_positions());
+            std::this_thread::sleep_for(period);
+        }
+    });
+
+    std::cout << "Recording... Press ENTER to STOP.\n";
+    std::cin.get();
+    stop_recording.store(true);
     record_thread.join();
 
     float total_sec = static_cast<float>(frames.size()) * kSampleDt;
     std::cout << "Captured " << frames.size() << " frames ("
               << total_sec << " s).\n";
-    std::cout << "Saving to: " << filepath << " ... " << std::flush;
 
+    // Phase 3: ramp weight 1 → 0 so sport_mode resumes full arm authority
+    std::cout << "Releasing damping (" << kRampDuration << " s)...\n";
+    for (int i = ramp_steps - 1; i >= 0; --i) {
+        weight.store(static_cast<float>(i) / ramp_steps);
+        std::this_thread::sleep_for(period);
+    }
+    weight.store(0.f);
+    std::this_thread::sleep_for(period);
+
+    stop_publisher.store(true);
+    publisher_thread.join();
+
+    std::cout << "Saving to: " << filepath << " ... " << std::flush;
     if (SaveSeq(filepath, frames)) {
         std::cout << "done.\n";
     } else {
