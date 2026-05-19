@@ -7,17 +7,24 @@
 // Replay sequence:
 //   1. Engage   (2 s) — weight ramps 0 → 1, arms ease toward first frame
 //   2. Playback       — every frame replayed at original sample rate
-//   3. Hold           — freezes on last frame until Ctrl+C  (default)
-//      OR Release (2 s) — weight ramps 1 → 0, sport_mode resumes authority
+//   3. Hold           — freezes on last frame until ENTER  (default)
+//      On ENTER the sequence is replayed in reverse (last → first frame)
+//      to gracefully return to the starting pose before releasing.
+//      Ctrl+C during the reverse playback acts as an emergency abort.
+//   4. Release (2 s)  — weight ramps 1 → 0, sport_mode resumes authority
+//      OR (--no-hold) — skips hold + reverse and releases immediately.
 //
 // Usage:
 //   g1_arm_replay <network_interface> <input_file> [--no-hold]
 //
 // Examples:
-//   ./g1_arm_replay eth0 wave.seq            # replay then hold (default)
-//   ./g1_arm_replay eth0 wave.seq --no-hold  # replay then release
+//   ./g1_arm_replay eth0 wave.seq            # replay then hold; ENTER reverses + releases
+//   ./g1_arm_replay eth0 wave.seq --no-hold  # replay then release immediately
 
 #include <yaml-cpp/yaml.h>
+
+#include <poll.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -40,9 +47,22 @@
 static const std::string kTopicArmSDK = "rt/arm_sdk";
 static const std::string kTopicState  = "rt/lowstate";
 
-// Set by SIGINT (Ctrl+C) to trigger a clean release from hold mode
-static std::atomic<bool> g_shutdown{false};
-static void SigintHandler(int) { g_shutdown.store(true); }
+// Ctrl+C acts as an emergency abort during reverse playback (skips the
+// remaining reverse frames and goes straight to the weight ramp-down).
+static std::atomic<int> g_sigint_count{0};
+static void SigintHandler(int) { g_sigint_count.fetch_add(1); }
+
+// Non-blocking check: returns true if there's data available on stdin
+// (i.e. the user pressed Enter since we last drained it).
+static bool EnterPressed() {
+    pollfd pfd{STDIN_FILENO, POLLIN, 0};
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        std::string line;
+        std::getline(std::cin, line);
+        return true;
+    }
+    return false;
+}
 
 // Joint index enum matching the G1 motor ordering in LowState/LowCmd.
 enum JointIndex {
@@ -158,7 +178,8 @@ int main(int argc, char const* argv[]) {
     if (argc < 3) {
         std::cout << "Usage: " << argv[0]
                   << " <network_interface> <input_file> [--no-hold]\n"
-                  << "  Default: freeze on last frame after replay (Ctrl+C to release).\n"
+                  << "  Default: freeze on last frame after replay; ENTER plays\n"
+                  << "           the sequence in reverse, then releases.\n"
                   << "  --no-hold: release arm control immediately after replay.\n"
                   << "Example: " << argv[0] << " eth0 wave.seq\n";
         return -1;
@@ -272,17 +293,38 @@ int main(int argc, char const* argv[]) {
     }
     std::cout << "\n";
 
-    // Phase 3a: Hold — keep publishing the last frame until Ctrl+C.
+    // Phase 3a: Hold — keep publishing the last frame until ENTER.
     if (hold_after_replay) {
         for (int j = 0; j < kNumJoints; ++j) {
             jpos_des[j] = frames.back()[j];
         }
-        std::cout << "Holding last position. Press Ctrl+C to release.\n";
-        while (!g_shutdown.load()) {
+        std::cout << "Holding last position. Press ENTER to replay backward and release.\n";
+        while (!EnterPressed()) {
             publish(1.f);
             std::this_thread::sleep_for(period);
         }
-        std::cout << "\nCtrl+C received — releasing arm control.\n";
+        std::cout << "ENTER received — replaying sequence in reverse "
+                  << "(Ctrl+C to abort)...\n";
+
+        // Phase 3a-reverse: walk through frames last → first to gracefully
+        // return to the recording's starting pose before handing back control.
+        for (size_t i = frames.size(); i-- > 0; ) {
+            if (g_sigint_count.load() > 0) {
+                std::cout << "\nCtrl+C — aborting reverse playback.\n";
+                break;
+            }
+            if (i % 50 == 0) {
+                std::cout << "  reverse frame " << i << "/" << frames.size()
+                          << "\r" << std::flush;
+            }
+            for (int j = 0; j < kNumJoints; ++j) {
+                jpos_des[j] += std::clamp(
+                    frames[i][j] - jpos_des[j], -kMaxJointDelta, kMaxJointDelta);
+            }
+            publish(1.f);
+            std::this_thread::sleep_for(period);
+        }
+        std::cout << "\n";
     }
 
     // Phase 3b: Release — ramp weight 1 → 0, returning authority to sport_mode.
