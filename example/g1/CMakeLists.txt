@@ -43,8 +43,11 @@ if(yaml-cpp_FOUND)
 
         add_executable(g1_arm_replay high_level/g1_arm_replay.cpp)
         target_link_libraries(g1_arm_replay PRIVATE unitree_sdk2 yaml-cpp)
+
+        add_executable(g1_arm_replay_no_rewind high_level/g1_arm_replay_no_rewind.cpp)
+        target_link_libraries(g1_arm_replay_no_rewind PRIVATE unitree_sdk2 yaml-cpp)
     else()
-        message(STATUS "yaml-cpp version ${yaml-cpp_VERSION} is too old, skipping build of g1_dual_arm_example, g1_arm_record, g1_arm_replay.")
+        message(STATUS "yaml-cpp version ${yaml-cpp_VERSION} is too old, skipping build of g1_dual_arm_example, g1_arm_record, g1_arm_replay, g1_arm_replay_no_rewind.")
     endif()
 endif()
 
