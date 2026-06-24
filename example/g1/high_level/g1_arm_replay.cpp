@@ -1,21 +1,30 @@
 // G1 arm motion replayer.
 //
-// Loads a binary file recorded by g1_arm_record and plays it back through
+// Loads a .seq file recorded by g1_arm_record and plays it back through
 // the rt/arm_sdk high-level arm overlay. Legs stay under sport_mode — only
 // arm and waist joints are overridden.
 //
 // Replay sequence:
 //   1. Engage   (2 s) — weight ramps 0 → 1, arms ease toward first frame
 //   2. Playback       — every frame replayed at original sample rate
-//   3. Hold           — freezes on last frame until Ctrl+C  (default)
-//      OR Release (2 s) — weight ramps 1 → 0, sport_mode resumes authority
+//   3. Hold           — freezes on last frame until ENTER  (default)
+//      On ENTER the sequence is replayed in reverse (last → first frame)
+//      to gracefully return to the starting pose before releasing.
+//      Ctrl+C during the reverse playback acts as an emergency abort.
+//   4. Release (2 s)  — weight ramps 1 → 0, sport_mode resumes authority
+//      OR (--no-hold) — skips hold + reverse and releases immediately.
 //
 // Usage:
 //   g1_arm_replay <network_interface> <input_file> [--no-hold]
 //
 // Examples:
-//   ./g1_arm_replay eth0 wave.bin            # replay then hold (default)
-//   ./g1_arm_replay eth0 wave.bin --no-hold  # replay then release
+//   ./g1_arm_replay eth0 wave.seq            # replay then hold; ENTER reverses + releases
+//   ./g1_arm_replay eth0 wave.seq --no-hold  # replay then release immediately
+
+#include <yaml-cpp/yaml.h>
+
+#include <poll.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -30,10 +39,6 @@
 #include <thread>
 #include <vector>
 
-// Set by SIGINT (Ctrl+C) to trigger a clean release from hold mode
-static std::atomic<bool> g_shutdown{false};
-static void SigintHandler(int) { g_shutdown.store(true); }
-
 #include <unitree/idl/hg/LowCmd_.hpp>
 #include <unitree/idl/hg/LowState_.hpp>
 #include <unitree/robot/channel/channel_publisher.hpp>
@@ -41,6 +46,23 @@ static void SigintHandler(int) { g_shutdown.store(true); }
 
 static const std::string kTopicArmSDK = "rt/arm_sdk";
 static const std::string kTopicState  = "rt/lowstate";
+
+// Ctrl+C acts as an emergency abort during reverse playback (skips the
+// remaining reverse frames and goes straight to the weight ramp-down).
+static std::atomic<int> g_sigint_count{0};
+static void SigintHandler(int) { g_sigint_count.fetch_add(1); }
+
+// Non-blocking check: returns true if there's data available on stdin
+// (i.e. the user pressed Enter since we last drained it).
+static bool EnterPressed() {
+    pollfd pfd{STDIN_FILENO, POLLIN, 0};
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        std::string line;
+        std::getline(std::cin, line);
+        return true;
+    }
+    return false;
+}
 
 // Joint index enum matching the G1 motor ordering in LowState/LowCmd.
 enum JointIndex {
@@ -87,7 +109,7 @@ enum JointIndex {
     kNotUsedJoint5
 };
 
-// The 17 joints replayed (7 left arm + 7 right arm + 3 waist).
+// The 17 joints replayed: 7 left arm + 7 right arm + 3 waist.
 static const std::array<JointIndex, 17> kArmJoints = {
     JointIndex::kLeftShoulderPitch,  JointIndex::kLeftShoulderRoll,
     JointIndex::kLeftShoulderYaw,    JointIndex::kLeftElbow,
@@ -102,59 +124,53 @@ static const std::array<JointIndex, 17> kArmJoints = {
     JointIndex::kWaistPitch
 };
 
-constexpr int   kNumJoints     = 17;
-constexpr float kKp            = 60.f;
-constexpr float kKd            = 1.5f;
-constexpr float kMaxJointVel   = 0.5f;   // rad/s — caps inter-frame step size
-constexpr float kRampDuration  = 2.0f;   // seconds for engage / release ramp
+constexpr int   kNumJoints    = 17;
+constexpr float kKp           = 60.f;
+constexpr float kKd           = 1.5f;
+constexpr float kMaxJointVel  = 0.5f;  // rad/s — caps inter-frame step size
+constexpr float kRampDuration = 2.0f;  // seconds for engage / release ramp
 
-// ─── Binary file format (must match g1_arm_record) ─────────────────────────
-// Offset  Size   Field
-//  0       4     magic      = 0x47314152 ("G1AR")
-//  4       4     num_joints (uint32)
-//  8       4     dt         (float, seconds per frame)
-// 12       4     num_frames (uint32)
-// 16      4 * num_joints * num_frames   frame data, row-major (float32)
-// ──────────────────────────────────────────────────────────────────────────
-
-constexpr uint32_t kFileMagic = 0x47314152u;
-
-struct FileHeader {
-    uint32_t magic;
-    uint32_t num_joints;
-    float    dt;
-    uint32_t num_frames;
-};
-
-bool LoadRecording(const std::string& path,
-                   std::vector<std::array<float, kNumJoints>>& frames,
-                   float& dt) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        std::cerr << "Cannot open file: " << path << "\n";
+// Loads a .seq file written by g1_arm_record.
+// Reads components[0]["frames"] — each row is one frame of kNumJoints values.
+bool LoadSeq(const std::string& path,
+             std::vector<std::array<float, kNumJoints>>& frames,
+             float& dt) {
+    YAML::Node root;
+    try {
+        root = YAML::LoadFile(path);
+    } catch (const YAML::Exception& e) {
+        std::cerr << "Failed to parse " << path << ": " << e.what() << "\n";
         return false;
     }
-    FileHeader hdr{};
-    f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (hdr.magic != kFileMagic) {
-        std::cerr << "Invalid file: magic number mismatch.\n";
+
+    if (!root["components"] || root["components"].size() == 0) {
+        std::cerr << "No 'components' found in " << path << "\n";
         return false;
     }
-    if (hdr.num_joints != kNumJoints) {
-        std::cerr << "Joint count mismatch: file=" << hdr.num_joints
-                  << " expected=" << kNumJoints << "\n";
+
+    auto component = root["components"][0];
+
+    int num_parts = component["num_parts"].as<int>();
+    if (num_parts != kNumJoints) {
+        std::cerr << "Joint count mismatch: file has " << num_parts
+                  << " parts, expected " << kNumJoints << "\n";
         return false;
     }
-    dt = hdr.dt;
-    frames.resize(hdr.num_frames);
-    for (auto& frame : frames) {
-        f.read(reinterpret_cast<char*>(frame.data()),
-               kNumJoints * sizeof(float));
+
+    int frame_rate = component["frame_rate"].as<int>();
+    dt = 1.0f / static_cast<float>(frame_rate);
+
+    auto yaml_frames = component["frames"];
+    frames.clear();
+    frames.reserve(yaml_frames.size());
+    for (const auto& row : yaml_frames) {
+        std::array<float, kNumJoints> frame{};
+        for (int i = 0; i < kNumJoints; ++i) {
+            frame[i] = row[i].as<float>();
+        }
+        frames.push_back(frame);
     }
-    if (!f) {
-        std::cerr << "File read error (file may be truncated).\n";
-        return false;
-    }
+
     return true;
 }
 
@@ -162,9 +178,10 @@ int main(int argc, char const* argv[]) {
     if (argc < 3) {
         std::cout << "Usage: " << argv[0]
                   << " <network_interface> <input_file> [--no-hold]\n"
-                  << "  Default: freeze on last frame after replay (Ctrl+C to release).\n"
+                  << "  Default: freeze on last frame after replay; ENTER plays\n"
+                  << "           the sequence in reverse, then releases.\n"
                   << "  --no-hold: release arm control immediately after replay.\n"
-                  << "Example: " << argv[0] << " eth0 wave.bin\n";
+                  << "Example: " << argv[0] << " eth0 wave.seq\n";
         return -1;
     }
 
@@ -180,7 +197,7 @@ int main(int argc, char const* argv[]) {
     // Load recording before initialising DDS so we fail fast on bad files
     std::vector<std::array<float, kNumJoints>> frames;
     float dt = 0.02f;
-    if (!LoadRecording(filepath, frames, dt)) return -1;
+    if (!LoadSeq(filepath, frames, dt)) return -1;
 
     float total_sec = static_cast<float>(frames.size()) * dt;
     std::cout << "Loaded " << frames.size() << " frames ("
@@ -190,10 +207,10 @@ int main(int argc, char const* argv[]) {
 
     unitree::robot::ChannelFactory::Instance()->Init(0, network_interface);
 
-    // Publisher: arm_sdk overlay — legs remain under sport_mode control
-    using LowCmd  = unitree_hg::msg::dds_::LowCmd_;
+    using LowCmd   = unitree_hg::msg::dds_::LowCmd_;
     using LowState = unitree_hg::msg::dds_::LowState_;
 
+    // Publisher: arm_sdk overlay — legs remain under sport_mode control
     unitree::robot::ChannelPublisherPtr<LowCmd> pub;
     pub.reset(new unitree::robot::ChannelPublisher<LowCmd>(kTopicArmSDK));
     pub->InitChannel();
@@ -214,7 +231,7 @@ int main(int argc, char const* argv[]) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     std::cout << " OK\n";
 
-    // Read current arm positions — used as the starting point for ramp-in
+    // Snapshot the robot's current arm positions as the ramp-in starting point
     std::array<float, kNumJoints> jpos_des{};
     {
         std::lock_guard<std::mutex> lk(state_mutex);
@@ -276,18 +293,38 @@ int main(int argc, char const* argv[]) {
     }
     std::cout << "\n";
 
-    // Phase 3a: Hold — keep publishing the last frame until Ctrl+C.
+    // Phase 3a: Hold — keep publishing the last frame until ENTER.
     if (hold_after_replay) {
-        // jpos_des already contains the last replayed frame
         for (int j = 0; j < kNumJoints; ++j) {
             jpos_des[j] = frames.back()[j];
         }
-        std::cout << "Holding last position. Press Ctrl+C to release.\n";
-        while (!g_shutdown.load()) {
+        std::cout << "Holding last position. Press ENTER to replay backward and release.\n";
+        while (!EnterPressed()) {
             publish(1.f);
             std::this_thread::sleep_for(period);
         }
-        std::cout << "\nCtrl+C received — releasing arm control.\n";
+        std::cout << "ENTER received — replaying sequence in reverse "
+                  << "(Ctrl+C to abort)...\n";
+
+        // Phase 3a-reverse: walk through frames last → first to gracefully
+        // return to the recording's starting pose before handing back control.
+        for (size_t i = frames.size(); i-- > 0; ) {
+            if (g_sigint_count.load() > 0) {
+                std::cout << "\nCtrl+C — aborting reverse playback.\n";
+                break;
+            }
+            if (i % 50 == 0) {
+                std::cout << "  reverse frame " << i << "/" << frames.size()
+                          << "\r" << std::flush;
+            }
+            for (int j = 0; j < kNumJoints; ++j) {
+                jpos_des[j] += std::clamp(
+                    frames[i][j] - jpos_des[j], -kMaxJointDelta, kMaxJointDelta);
+            }
+            publish(1.f);
+            std::this_thread::sleep_for(period);
+        }
+        std::cout << "\n";
     }
 
     // Phase 3b: Release — ramp weight 1 → 0, returning authority to sport_mode.
